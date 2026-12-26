@@ -85,7 +85,9 @@ help_text = """
 """.strip()
 
 clanbattle_info: Dict[int, ClanBattle] = {}
-notice_update_time: Dict[int, int] = {}
+notice_update_time: Dict[int, float] = {}
+# 未开启监控时也可以手动修正战报。
+report_update_time: Dict[int, float] = {}
 clanbattle_pool = ClanBattlePool(ClientSetting.clanbattle_max.value)
 
 sv = Service(
@@ -246,9 +248,8 @@ async def enable_first_day_carry(bot: HoshinoBot, ev: CQEvent):
     count += policy.get("corrected_count", 0)
     description = "每期自动识别首日，设置持续保留" if automatic else "手动指定首日"
     day = policy["date"] or "待识别（需开启国服会战监控；台服请手动指定日期）"
-    notice_update_time[ev.group_id] = int(time.time())
-    if clan_info := clanbattle_info.get(ev.group_id):
-        clan_info.dao_update_time = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
+    report_update_time[ev.group_id] = time.time()
     await bot.send(
         ev, f"已开启首日满补模式，{description}。本期首日：{day}（05:00 至次日05:00，UTC+8）。\n"
         f"首日优先按前期存补、D面用补推算，允许提前用补和正常起刀。已更新 {count} 条战报。\n"
@@ -262,7 +263,7 @@ async def disable_first_day_carry(bot: HoshinoBot, ev: CQEvent):
         await bot.send(ev, "请由本群群主、管理员或bot主人在群内设置")
         return
     await pcr_sqla.set_first_day_carry_policy(ev.group_id, False)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "已关闭首日满补模式，后续记录恢复正常判定；已修正记录保留，可用【修正出刀】调整。")
 
 
@@ -491,7 +492,7 @@ async def subscirbe(bot: HoshinoBot, ev: CQEvent):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, f"预约成功：{lap}周目{boss}王" if lap else f"预约成功：当前周目{boss}王", at_sender=True)
 
 
@@ -533,7 +534,7 @@ async def cancelsubscirbe(bot: HoshinoBot, ev: CQEvent):
         return
 
     await pcr_sqla.delete_notice(NoticeType.subscribe.value, ev.group_id, boss, qq_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "取消成功", at_sender=True)
 
 
@@ -547,7 +548,7 @@ async def cleansubscirbe(bot: HoshinoBot, ev: CQEvent, qq_id: int):
         return
 
     await pcr_sqla.delete_notice(NoticeType.subscribe.value, ev.group_id, boss)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "清除成功", at_sender=True)
 
 
@@ -557,7 +558,7 @@ async def addsl(bot: HoshinoBot, ev: CQEvent):
     if await pcr_sqla.add_sl(
         SLDao(group_id=ev.group_id, user_id=get_qid(ev)[0], time=int(time.time()))
     ):
-        notice_update_time[ev.group_id] = int(time.time())
+        notice_update_time[ev.group_id] = time.time()
         await bot.send(ev, "SL已记录", at_sender=True)
     else:
         await bot.send(ev, "今天已经SL过了", at_sender=True)
@@ -585,14 +586,14 @@ async def climbtree(bot: HoshinoBot, ev: CQEvent):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "上树成功", at_sender=True)
 
 
 @_member_command(r"下树")
 async def offtree(bot: HoshinoBot, ev: CQEvent):
     await pcr_sqla.delete_notice(NoticeType.tree.value, ev.group_id, user_id=get_qid(ev)[0])
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "下树成功", at_sender=True)
 
 
@@ -626,7 +627,7 @@ async def apply(bot: HoshinoBot, ev: CQEvent):
             text=text,
         )
     )
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "申请成功", at_sender=True)
     msg = ""
     apply_info = await pcr_sqla.get_notice(
@@ -648,7 +649,7 @@ async def cancel_apply(bot: HoshinoBot, ev: CQEvent):
     qq_id = get_qid(ev)[0]
 
     await pcr_sqla.delete_notice(NoticeType.apply.value, ev.group_id, user_id=qq_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "取消成功", at_sender=True)
 
 
@@ -656,7 +657,7 @@ async def cancel_apply(bot: HoshinoBot, ev: CQEvent):
 @check_priv_adimin(False)
 async def clear_apply(bot: HoshinoBot, ev: CQEvent, qq_id: int):
     await pcr_sqla.delete_notice(NoticeType.apply.value, ev.group_id)
-    notice_update_time[ev.group_id] = int(time.time())
+    notice_update_time[ev.group_id] = time.time()
     await bot.send(ev, "清空成功", at_sender=True)
 
 
@@ -759,8 +760,7 @@ async def correct_dao(bot: HoshinoBot, ev: CQEvent):
     if await pcr_sqla.correct_dao(
         int(info[1]), 0 if dao == "完整刀" else 1 if dao == "尾刀" else 0.5, ev.group_id
     ):
-        if clan_info := clanbattle_info.get(ev.group_id):
-            clan_info.dao_update_time = int(time.time())
+        report_update_time[ev.group_id] = time.time()
         await bot.send(ev, "修改成功")
     else:
         await bot.send(ev, "出刀编号不存在，请重新查询战报，使用最新出刀编号。")

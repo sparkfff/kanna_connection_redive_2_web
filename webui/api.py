@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from ..util.tools import daoflag2str, anywhere_send
 
-from ..clanbattle import clanbattle_info, notice_update_time
+from ..clanbattle import clanbattle_info, notice_update_time, report_update_time
 from ..util.auto_boss import clan_boss_info
 from ..util.knife_policy import first_day_carry_active, first_day_window, game_day
 from ..clanbattle.carry_schedule import sync_first_day_carry
@@ -64,11 +64,6 @@ from starlette.routing import Mount
 # 先移除所有已直接注册到 app 的路由（目前尚无，因为我们下面统一用 router）
 # 做法：创建一个 root_router 承载全部业务路由，再用 /kanna_dependency 前缀挂载
 api_router = APIRouter(prefix=WebSetting.api_base.value)
-
-update_time: Dict[str, Dict[str, int]] = {"report": {}, "notice": {}, "dashboard": {}}
-report_time = update_time["report"]
-notice_time = update_time["notice"]
-dashboard_time = update_time["dashboard"]
 
 
 @api_router.post("/login")
@@ -295,10 +290,7 @@ async def update_first_day_carry(
         automatic=form.automatic if form.enabled else None,
         battle_id=0 if form.enabled else None,
     )
-    now = int(time.time())
-    notice_update_time[group_id] = now
-    if clan_info := clanbattle_info.get(group_id):
-        clan_info.dao_update_time = now
+    report_update_time[group_id] = time.time()
     response = await first_day_carry_state(group_id)
     response.corrected_count += count
     return response
@@ -533,7 +525,7 @@ async def add_notice(notice: NoticeCache, token: CookieCache = Depends(verify_co
             raise HTTPException(status.HTTP_403_FORBIDDEN, "已经sl过了")
     else:
         await pcr_sqla.add_notice(notice)
-    notice_update_time[int(notice.group_id)] = int(time.time())
+    notice_update_time[int(notice.group_id)] = time.time()
     await anywhere_send(
         get_notice_msg(
             notice.notice_type, target_id, notice.boss, notice.lap, notice.text
@@ -570,7 +562,7 @@ async def remove_notice(notice: NoticeCache, token: CookieCache = Depends(verify
             notice.boss,
             user_id=target_id,
         )
-    notice_update_time[int(notice.group_id)] = int(time.time())
+    notice_update_time[int(notice.group_id)] = time.time()
     await anywhere_send(
         cancel_notice_msg(
             notice.notice_type, target_id, notice.boss, operator=user_id
@@ -603,7 +595,7 @@ async def remove_notice_special(
         user_id=notice.user_id,
         lap=notice.lap,
     )
-    notice_update_time[int(notice.group_id)] = int(time.time())
+    notice_update_time[int(notice.group_id)] = time.time()
     await anywhere_send(
         cancel_notice_msg(
             notice.notice_type, notice.user_id, notice.boss, operator=user_id
@@ -613,78 +605,57 @@ async def remove_notice_special(
     return "取消成功"
 
 
-def dashboard_push_marker(clan_info) -> int:
-    """仪表盘 SSE 的推送判据：下面几个标记里最大的那个，比上次推送时大了就推一次。
+def report_push_marker(group_id: int):
+    clan = clanbattle_info.get(group_id)
+    return (game_day(time.time()), report_update_time.get(group_id, 0),
+            getattr(clan, "dao_update_time", 0))
 
-    三路变化各自独立：
 
-    - `dao_update_time`     出刀入库（今日/昨日出刀、伤害排行都会变）
-    - `fighter_update_time` 战斗人数变化（「正在出刀」卡片）
-    - `rank_update_time`    **会战排名变化**（「公会排名」卡片）
-
-    排名必须单独算一路：它跟本团有没有人出刀**无关** —— 游戏侧每半小时刷一次榜，
-    别的公会在打，我们排名就会动。以前只看出刀和人数，于是「一直没人出刀」时排名
-    变了前端也收不到，卡片一直停在旧值、手动刷新页面才更新
-    （2026-09-24 用户报的现象）。`ClanBattle.set_rank()` 负责在排名真的变了时打戳。
-    """
-    return max(
-        getattr(clan_info, "dao_update_time", 0) or 0,
-        getattr(clan_info, "fighter_update_time", 0) or 0,
-        getattr(clan_info, "rank_update_time", 0) or 0,
+def dashboard_push_marker(group_id: int):
+    # 血量、周目和排名可以独立变化，不必为它们重建整份战报。
+    marker = (report_push_marker(group_id), notice_update_time.get(group_id, 0))
+    clan = clanbattle_info.get(group_id)
+    if clan is None:
+        return marker
+    running = clan.loop_check
+    return marker + (
+        clan.loop_num, bool(running), bool(running and int(time.time()) - running > 30),
+        clan.period, clan.lap_num, clan.rank_update_time, clan.fighter_update_time,
+        tuple((boss.order, boss.lap_num, boss.current_hp, boss.max_hp) for boss in clan.boss),
     )
+
+
+async def stream_changes(group_id, token, marker, load):
+    # 每个连接独立记录进度，避免同一账号的多个标签页或群互相吞掉更新。
+    # 建连或重连后同步一次。取数前保存标记，查询期间的新变化留到下一轮。
+    last = None
+    while True:
+        await asyncio.sleep(3)
+        current = marker(group_id)
+        if current != last:
+            last = current
+            yield json.dumps(await load(group_id, token))
 
 
 @api_router.get("/{group_id}/renew_dashboard")
 async def renew_dashboard(group_id: int, token: CookieCache = Depends(verify_group_access)):
-    async def dashboard_generator():
-        dashboard_time[token.token] = int(time.time())
-        notice_time[token.token] = int(time.time())
-        while True:
-            await asyncio.sleep(3)  # 3 秒轮询一次变化标记，加速网页端实时刷新
-            if clan_info := clanbattle_info.get(group_id, None):
-                # 出刀入库 / 战斗人数变化 / 会战排名变化 —— 判据见 dashboard_push_marker
-                latest = dashboard_push_marker(clan_info)
-                if latest > dashboard_time[token.token]:
-                    dashboard_time[token.token] = latest
-                    yield json.dumps(await dashboard_info(group_id, token))
-                    continue
-            if update_time := notice_update_time.get(group_id, 0):
-                if update_time > notice_time[token.token]:
-                    notice_time[token.token] = update_time
-                    yield json.dumps(await dashboard_info(group_id, token))
-
-    return EventSourceResponse(content=dashboard_generator())
+    return EventSourceResponse(content=stream_changes(
+        group_id, token, dashboard_push_marker, dashboard_info,
+    ))
 
 
 @api_router.get("/{group_id}/renew_report")
 async def renew_report(group_id: int, token: CookieCache = Depends(verify_group_access)):
-    async def report_generator():
-        report_time[token.token] = int(time.time())
-        while True:
-            await asyncio.sleep(3)  # 3 秒轮询一次变化标记，加速网页端实时刷新
-            if clan_info := clanbattle_info.get(group_id, None):
-                if clan_info.dao_update_time > report_time[token.token]:
-                    yield json.dumps(await clan_report(group_id, token))
-                    report_time[token.token] = clan_info.dao_update_time
-            if not report_time[token.token]:
-                yield json.dumps(await clan_report(group_id, token))
-                report_time[token.token] = int(time.time())
-
-    return EventSourceResponse(content=report_generator())
+    return EventSourceResponse(content=stream_changes(
+        group_id, token, report_push_marker, clan_report,
+    ))
 
 
 @api_router.get("/{group_id}/renew_notice")
 async def renew_notice(group_id: int, token: CookieCache = Depends(verify_group_access)):
-    async def notice_generator():
-        notice_time[token.token] = int(time.time())
-        while True:
-            await asyncio.sleep(3)  # 3 秒轮询一次变化标记，加速网页端实时刷新
-            if update_time := notice_update_time.get(group_id, 0):
-                if update_time > notice_time[token.token]:
-                    yield json.dumps(await clan_notice(group_id, token))
-                    notice_time[token.token] = update_time
-
-    return EventSourceResponse(content=notice_generator())
+    return EventSourceResponse(content=stream_changes(
+        group_id, token, lambda gid: notice_update_time.get(gid, 0), clan_notice,
+    ))
 
 
 @api_router.post("/correct_dao")
@@ -703,9 +674,7 @@ async def correct_dao_record(
         0 if correct.type == "完整刀" else 1 if correct.type == "尾刀" else 0.5,
         correct.group_id,
     ):
-        report_time[token.token] = 0
-        if clan_info := clanbattle_info.get(int(correct.group_id)):
-            clan_info.dao_update_time = int(time.time())
+        report_update_time[int(correct.group_id)] = time.time()
         return "修改成功"
     else:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "出刀编号不存在，请刷新战报后使用最新出刀编号")

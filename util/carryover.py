@@ -1,6 +1,7 @@
 """Infer complete daily attack histories. Guesses never generate return-time notices."""
 
 from collections import Counter
+from functools import lru_cache
 from typing import NamedTuple
 
 
@@ -94,11 +95,6 @@ def _paths(rows, teams):
                     stock = pending[:j] + pending[j+1:]
                     yield from visit(i + 1, starts, _Path(flags + (.5,), origins + (source,), stock))
 
-    if (len(rows) > 6 or any(not isinstance(r.remain_time, int) or not 0 < r.remain_time <= 90
-                              for r in rows)):
-        return
-    if any(a.time >= b.time for a, b in zip(rows, rows[1:])):
-        return
     yield from visit(0, 0, _Path((), (), ()))
 
 
@@ -130,6 +126,18 @@ class DayPlan(NamedTuple):
     estimate: dict
 
 
+class _Evidence(NamedTuple):
+    remain_time: int
+    battle_time: int
+    boss_hp: int
+    raw_damage: int
+    kill_confirmed: bool
+    knife_source: str
+    flag: float
+    battle_stage: str
+    team: frozenset
+
+
 def plan_day(records):
     """One feasible display path, with seconds and stock bounds from ALL paths.
 
@@ -137,7 +145,28 @@ def plan_day(records):
     incomplete or conflicting evidence. Estimates must not trigger a notice.
     """
     rows = list(records)
-    teams = [_team(row) for row in rows]
+    if len(rows) > 6 or any(not isinstance(r.remain_time, int) or not 0 < r.remain_time <= 90
+                            for r in rows):
+        return None
+    if any(a.time >= b.time for a, b in zip(rows, rows[1:])):
+        return None
+    # Cache the ordered evidence, never ORM objects or previously inferred flags.
+    # A late attack, HP correction, manual override or team change gets a new key.
+    evidence = tuple(_Evidence(
+        r.remain_time, r.battle_time, r.boss_hp, r.raw_damage, r.kill_confirmed,
+        r.knife_source, r.flag if r.knife_source == 'manual' else 0,
+        getattr(r, 'battle_stage', ''), frozenset(_team(r)),
+    ) for r in rows)
+    plan = _plan_day(evidence)
+    if plan is None:
+        return None
+    # Do not share mutable results with callers.
+    return DayPlan(plan.flags, plan.returns, plan.remaining.copy(), plan.estimate.copy())
+
+
+@lru_cache(maxsize=512)
+def _plan_day(rows):
+    teams = [row.team for row in rows]
     paths = list(_paths(rows, teams))
     if not paths:
         return None
