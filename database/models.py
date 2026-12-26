@@ -76,6 +76,7 @@ class RecordDao(DataBase, table=True):
     carry_seconds: int = Field(default=0, title="获得补偿秒数")
     own_units: str = Field(default="", title="战报角色归属信息（可能含支援，不用于硬判定）")
     knife_source: str = Field(default="", title="出刀类型判定来源")
+    battle_stage: str = Field(default="", title="出刀时所在阶段，旧记录可为空")
     unit1: int = Field(title="出战角色1-ID")
     unit2: Optional[int] = Field(default=0, title="出战角色2-ID")
     unit3: Optional[int] = Field(default=0, title="出战角色3-ID")

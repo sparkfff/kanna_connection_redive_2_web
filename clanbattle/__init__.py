@@ -251,7 +251,7 @@ async def enable_first_day_carry(bot: HoshinoBot, ev: CQEvent):
         clan_info.dao_update_time = int(time.time())
     await bot.send(
         ev, f"已开启首日满补模式，{description}。本期首日：{day}（05:00 至次日05:00，UTC+8）。\n"
-        f"该日完整刀按补偿计，确认击杀记尾刀，短时补偿仍记补偿；已修正 {count} 条完整刀记录。\n"
+        f"首日优先按前期存补、D面用补推算，允许提前用补和正常起刀。已更新 {count} 条战报。\n"
         "其他游戏日正常判定。可发送【开启首日满补 YYYY-MM-DD】改为手动日期。",
     )
 
@@ -759,6 +759,8 @@ async def correct_dao(bot: HoshinoBot, ev: CQEvent):
     if await pcr_sqla.correct_dao(
         int(info[1]), 0 if dao == "完整刀" else 1 if dao == "尾刀" else 0.5, ev.group_id
     ):
+        if clan_info := clanbattle_info.get(ev.group_id):
+            clan_info.dao_update_time = int(time.time())
         await bot.send(ev, "修改成功")
     else:
         await bot.send(ev, "出刀编号不存在，请重新查询战报，使用最新出刀编号。")

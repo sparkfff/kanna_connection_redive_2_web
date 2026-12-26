@@ -9,8 +9,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel, func
 
 from ..basedata import FilePath, NoticeType
-from ..util.knife_policy import first_day_carry_active, first_day_window
-from ..util.carryover import classify_day, carry_seconds
+from ..util.knife_policy import first_day_window, game_day
+from ..util.carryover import classify_day
 from .models import (
     Account,
     ArenaSetting,
@@ -43,6 +43,7 @@ _COLUMN_MIGRATIONS = [
     ("recorddao", "carry_seconds", "INTEGER NOT NULL DEFAULT 0"),
     ("recorddao", "own_units", "VARCHAR NOT NULL DEFAULT ''"),
     ("recorddao", "knife_source", "VARCHAR NOT NULL DEFAULT ''"),
+    ("recorddao", "battle_stage", "VARCHAR NOT NULL DEFAULT ''"),
     ("groupsetting", "first_day_carry_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
     ("groupsetting", "first_day_carry_date", "VARCHAR NOT NULL DEFAULT ''"),
     ("groupsetting", "first_day_carry_automatic", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -247,35 +248,40 @@ class SQALA:
                 await session.flush()
                 for record in dao_list:
                     record.battle_log_id = record.id
-        for group_id, day in {(r.group_id, pcr_date(r.time).strftime('%Y-%m-%d')) for r in dao_list}:
-            await self.reclassify_carry_day(group_id, day)
+                for group_id, day in {(r.group_id, game_day(r.time)) for r in dao_list}:
+                    await self._reclassify_carry_day(session, group_id, day)
 
     async def reclassify_carry_day(self, group_id: int, day: str):
-        start, end = first_day_window(day)
         async with self.async_session() as session:
             async with session.begin():
-                result = await session.execute(select(RecordDao).where(
-                    RecordDao.group_id == group_id, RecordDao.time >= start, RecordDao.time < end,
-                ).order_by(RecordDao.time, RecordDao.id))
-                players = {}
-                for record in result.scalars().all():
-                    players.setdefault(record.pcrid, []).append(record)
-                for records in players.values():
-                    for record in records:
-                        # A previously inferred tail may become ambiguous when
-                        # late reports arrive. Never announce a new carry from
-                        # a possible compensation kill.
-                        record.carry_seconds = carry_seconds(
-                            record.boss_hp, record.raw_damage, record.remain_time, record.battle_time,
-                        ) if record.knife_source == 'manual' and record.flag == 1 else 0
-                    # Same-second reports have no reliable ordering across APIs.
-                    if len({r.time for r in records}) != len(records):
-                        continue
-                    for index, (flag, seconds) in classify_day(records).items():
-                        record = records[index]
-                        if record.knife_source != 'manual':
-                            record.flag = flag
-                        record.carry_seconds = seconds
+                await self._reclassify_carry_day(session, group_id, day)
+
+    async def _reclassify_carry_day(self, session, group_id: int, day: str) -> int:
+        """Commit evidence and its dependent flags together, including late inserts."""
+        start, end = first_day_window(day)
+        setting = await session.get(GroupSetting, int(group_id))
+        first_day = (setting and setting.first_day_carry_enabled
+                     and setting.first_day_carry_date == day)
+        result = await session.execute(select(RecordDao).where(
+            RecordDao.group_id == group_id, RecordDao.time >= start, RecordDao.time < end,
+        ).order_by(RecordDao.time, RecordDao.id))
+        players = {}
+        for record in result.scalars():
+            if first_day and record.knife_source != 'manual':
+                record.knife_source = 'policy'
+            players.setdefault(record.pcrid, []).append(record)
+
+        changed = 0
+        for records in players.values():
+            inferred = classify_day(records)
+            for index, record in enumerate(records):
+                # An incomplete day must not retain a previously predicted return.
+                flag, seconds = inferred.get(index, (record.flag, 0))
+                if record.knife_source != 'manual' and record.flag != flag:
+                    record.flag = flag
+                    changed += 1
+                record.carry_seconds = seconds
+        return changed
 
     async def get_attack_record(self, group_id: int, key):
         pcrid, lap, boss, timestamp = key
@@ -296,7 +302,6 @@ class SQALA:
 
     async def correct_kill_damage(self, group_id: int, caps: dict, kills=(), raw_damages=None):
         raw_damages = raw_damages or {}
-        policy = await self.get_first_day_carry_policy(group_id)
         async with self.async_session() as session:
             async with session.begin():
                 for key in dict.fromkeys((*caps, *kills)):
@@ -320,13 +325,8 @@ class SQALA:
                         record.kill_confirmed = True
                         if cap is not None:
                             record.boss_hp = cap
-                        if record.knife_source != 'manual' and (record.flag != 0.5 or (
-                            record.remain_time >= 90 and first_day_carry_active(policy, record.time)
-                        )):
-                            record.flag = 1
-                        record.carry_seconds = 0
-        for day in {pcr_date(key[3]).strftime('%Y-%m-%d') for key in (*caps, *kills)}:
-            await self.reclassify_carry_day(group_id, day)
+                for day in {game_day(key[3]) for key in (*caps, *kills)}:
+                    await self._reclassify_carry_day(session, group_id, day)
 
     async def get_record_keys_at(self, group_id: int, timestamp: int) -> set:
         async with self.async_session() as session:
@@ -430,7 +430,7 @@ class SQALA:
                 result = await session.execute(
                     select(RecordDao).where(
                         RecordDao.time >= date.timestamp(),
-                        RecordDao.time <= tomorrow.timestamp(),
+                        RecordDao.time < tomorrow.timestamp(),
                         RecordDao.group_id == group_id,
                     )
                 )
@@ -463,14 +463,11 @@ class SQALA:
             async with session.begin():
                 result = await session.execute(update(RecordDao).where(
                     RecordDao.id == record.id, RecordDao.group_id == group_id,
-                ).values(flag=flag, knife_source='manual', carry_seconds=(
-                    carry_seconds(record.boss_hp, record.raw_damage, record.remain_time, record.battle_time)
-                    if flag == 1 else 0
-                )))
-                changed = bool(result.rowcount)
-        if changed:
-            await self.reclassify_carry_day(group_id, pcr_date(record.time).strftime('%Y-%m-%d'))
-        return changed
+                ).values(flag=flag, knife_source='manual', carry_seconds=0))
+                if result.rowcount:
+                    await self._reclassify_carry_day(session, group_id, game_day(record.time))
+                    return True
+                return False
 
     # 通知部分
     async def get_notice(
@@ -1008,16 +1005,8 @@ class SQALA:
                     setting.first_day_carry_date = ""
                     setting.first_day_carry_battle_id = 0
                 if window:
-                    result = await session.execute(
-                        update(RecordDao).where(
-                            RecordDao.group_id == int(group_id),
-                            RecordDao.time >= window[0],
-                            RecordDao.time < window[1],
-                            RecordDao.flag == 0,
-                            RecordDao.knife_source != 'manual',
-                        ).values(flag=0.5, knife_source='policy')
-                    )
-                    return result.rowcount
+                    await session.flush()
+                    return await self._reclassify_carry_day(session, group_id, day)
                 return 0
 
     async def init_jjc_setting(self, user_setting: ArenaSetting):

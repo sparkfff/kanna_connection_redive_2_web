@@ -25,7 +25,7 @@ from ..login import run_group
 from ..util.task_pool import PoolBase, PrioritizedQueryItemBase
 from ..util.tools import anywhere_send
 from ..util.auto_boss import clan_boss_info
-from ..util.knife_policy import classify_knife, first_day_carry_active, game_day
+from ..util.knife_policy import classify_knife, game_day
 from .base import find_item, format_bignum, format_precent
 from .damage_correction import DamageCorrectionTracker
 from .carry_schedule import sync_first_day_carry
@@ -229,10 +229,9 @@ class ClanBattle:
         time_line = await self.client.time_line_report(
             pcrid, self.clan_battle_id, record.battle_log_id
         )
-        policy = await sync_first_day_carry(self.group_id, self)
         key = (pcrid, record.lap_num, record.order_num, time)
         killed = allow_damage_correction and self.damage_correction.is_kill(record)
-        flag = classify_knife(time_line.start_remain_time, time_line.battle_time, killed, time, policy)
+        flag = classify_knife(time_line.start_remain_time, time_line.battle_time, killed, time)
         temp_dict = {
             "group_id": self.group_id,
             "battle_log_id": 0,  # Assigned the unique database ID after insertion.
@@ -250,7 +249,8 @@ class ClanBattle:
             "raw_damage": self.damage_correction.raw_damage(record) if allow_damage_correction else record.total_damage,
             "boss_hp": (self.damage_correction.cap_for(key) or 0) if allow_damage_correction else 0,
             "kill_confirmed": killed,
-            "knife_source": "policy" if flag == .5 and time_line.start_remain_time == 90 and first_day_carry_active(policy, time) else "timing",
+            "knife_source": "timing",
+            "battle_stage": clan_boss_info.lap2stage(record.lap_num),
             "own_units": ','.join(str(unit.unit_id) for unit in record.units if getattr(unit, 'viewer_id', None) == pcrid),
             "flag": flag,
         }

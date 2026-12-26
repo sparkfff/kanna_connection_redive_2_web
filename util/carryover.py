@@ -1,132 +1,171 @@
-"""Carry time and conservative, whole-day attack classification."""
+"""Infer complete daily attack histories. Guesses never generate return-time notices."""
+
+from collections import Counter
+from typing import NamedTuple
 
 
 def carry_seconds(hp, damage, start_time, battle_time):
-    """ceil(110 - elapsed * hp / raw_damage), using exact integer arithmetic.
-
-    Formula: watermellye/pcr_calculator_plus, pcr_calculator.py:solve_equation.
-    Only a normal 90s attack can earn another carryover.
-    """
-    if (start_time != 90 or not isinstance(hp, int) or not isinstance(damage, int)
-            or not 0 < hp <= damage or not isinstance(battle_time, int)
+    """Only call for a normal kill. A missing HP snapshot need not hide a fast kill."""
+    if (start_time != 90 or not isinstance(battle_time, int)
             or not 0 <= battle_time <= start_time):
         return 0
-    return min(90, 110 - battle_time * hp // damage)
+    if isinstance(hp, int) and isinstance(damage, int) and 0 < hp <= damage:
+        # ceil(110 - elapsed * hp / raw), as in pcr_calculator_plus.
+        return min(90, 110 - battle_time * hp // damage)
+    # 0 < hp/raw <= 1. Do not infer from a missing/zero duration or inconsistent HP.
+    if 0 < battle_time <= 20 and not hp and isinstance(damage, int) and damage > 0:
+        return 90
+    return 0
 
 
-def own_units(record):
-    try:
-        return frozenset(int(value) for value in (record.own_units or '').split(',') if value)
-    except (ValueError, AttributeError):
-        return frozenset()
+def _matches(tail, seconds):
+    known = carry_seconds(tail.boss_hp, tail.raw_damage, 90, tail.battle_time)
+    if known:
+        return known == seconds
+    # Without a cap, only a lower bound is known (e.g. a 50s kill cannot give 26s).
+    elapsed = tail.battle_time
+    if not tail.boss_hp and isinstance(elapsed, int) and 0 < elapsed <= 90:
+        return seconds >= min(90, 110 - elapsed)
+    return True
 
 
-def _day_states(records):
-    """Enumerate the legal daily sequences and their unconsumed tokens.
+def _team(record):
+    units = {getattr(record, f'unit{i}', 0) for i in range(1, 6)}
+    units = {unit for unit in units if unit and unit > 0}
+    if len(units) < 5:
+        try:
+            saved = {int(x) for x in (record.own_units or '').split(',') if x}
+        except (ValueError, AttributeError):
+            saved = set()
+        if len(saved | units) <= 5:
+            units.update(x for x in saved if x > 0)
+    return units
 
-    A full attack or tail consumes one of three daily starts. A carry consumes
-    an earned token and cannot earn a second token. Reported unit viewer IDs
-    do not reliably identify support units, so incidental overlap is ignored.
-    An identical complete five-unit team cannot be another normal daily start.
-    Two or more characters from a pending tail also rule out a normal start;
-    a single shared character can be the one support unit and is ignored.
-    Missing history
-    is tolerated for identifiable short/manual carryovers. First-day policy
-    only changes displayed statistics; it cannot supply or consume tokens.
-    Ambiguous
-    90s attacks retain their original classification rather than moving the
-    error to the last attack of the day.
+
+def _compatible(teams, origins):
+    """Can every battle borrow at most one unit across the entire day?
+
+    Each normal start and its carry share one slot. An account's own copy of a
+    unit can be used within one slot. All appearances in other slots must be
+    rentals. Each mask uses one bit per battle, so there are at most 64 masks.
     """
-    records = list(records)
-    if len(records) > 12:
-        return set()
-    # Track observed starting seconds when a later carry consumes a tail.
-    # (normal starts, pending tokens, flags, consumed (origin, seconds))
-    states = {(0, (), (), ())}
-    complete_teams = set()
-    for index, record in enumerate(records):
-        units = own_units(record)
-        repeated_team = len(units) == 5 and units in complete_teams
-        if len(units) == 5:
-            complete_teams.add(units)
-        start = record.remain_time
-        source = record.knife_source or ''
-        # Duration and an old inferred flag are not proof of a boss kill.
-        # A wipe can end early too. Explicit manual choices remain authoritative.
-        killed = bool(record.kill_confirmed)
-        tail = killed
-        forced_carry = start < 90 or source == 'manual' and record.flag == .5
-        forced_normal = source == 'manual' and record.flag != .5
-        next_states = set()
-        earned = carry_seconds(record.boss_hp, record.raw_damage, start, record.battle_time)
-        for starts, tokens, flags, consumed in states:
-            reuses_tail = any(len(units & tail_units) >= 2 for _, _, tail_units in tokens)
-            if not forced_carry and start == 90 and starts < 3 and (not repeated_team and not reuses_tail or forced_normal):
-                flag = record.flag if forced_normal else 1 if tail else 0
-                new_tokens = (*tokens, (earned, index, units)) if killed or forced_normal and flag == 1 else tokens
-                next_states.add((starts + 1, new_tokens, (*flags, flag), consumed))
-            if not forced_normal:
-                # A zero token represents a confirmed tail with unknown length.
-                matches = {i for i, (length, _, _) in enumerate(tokens) if length in (0, start)}
-                reused_tokens = {i for i, (_, _, tail_units) in enumerate(tokens) if len(units & tail_units) >= 2}
-                if reused_tokens:
-                    matches &= reused_tokens
-                for i in matches:
-                    next_states.add((starts, tokens[:i] + tokens[i+1:], (*flags, .5), (*consumed, (tokens[i][1], start))))
-                if forced_carry and not matches and not tokens:
-                    next_states.add((starts, tokens, (*flags, .5), consumed))
-        states = next_states
-        if not states or len(states) > 2048:
-            return set()
-    return states
+    appearances = {}
+    for i, (team, slot) in enumerate(zip(teams, origins)):
+        for unit in team:
+            slots = appearances.setdefault(unit, {})
+            slots[slot] = slots.get(slot, 0) | (1 << i)
+    masks = {0}
+    for slots in appearances.values():
+        if len(slots) == 1:
+            continue
+        # Slots are disjoint. Try each possible owner slot for this unit.
+        all_bits = sum(slots.values())
+        rentals = [all_bits ^ own for own in slots.values()]
+        masks = {mask | rent for mask in masks for rent in rentals if not mask & rent}
+        if not masks:
+            return False
+    return True
+
+
+class _Path(NamedTuple):
+    flags: tuple       # 0 full, 1 normal kill, .5 carry (even if it killed)
+    origins: tuple     # index of the normal start for each battle
+    pending: tuple     # indices of unspent tails
+
+
+def _paths(rows, teams):
+    """At most three starts and three consumptions. No synthetic tokens."""
+    def visit(i, starts, path):
+        flags, origins, pending = path
+        if i == len(rows):
+            if _compatible(teams, origins):
+                yield path
+            return
+        row = rows[i]
+        start = row.remain_time
+        manual = row.knife_source == 'manual'
+        if start == 90 and starts < 3 and not (manual and row.flag == .5):
+            flag = row.flag if manual else (1 if row.kill_confirmed else 0)
+            stock = pending + (i,) if flag == 1 else pending
+            yield from visit(i + 1, starts + 1, _Path(flags + (flag,), origins + (i,), stock))
+        if not manual or row.flag == .5:
+            for j, source in enumerate(pending):
+                if _matches(rows[source], start):
+                    stock = pending[:j] + pending[j+1:]
+                    yield from visit(i + 1, starts, _Path(flags + (.5,), origins + (source,), stock))
+
+    if (len(rows) > 6 or any(not isinstance(r.remain_time, int) or not 0 < r.remain_time <= 90
+                              for r in rows)):
+        return
+    if any(a.time >= b.time for a, b in zip(rows, rows[1:])):
+        return
+    yield from visit(0, 0, _Path((), (), ()))
+
+
+def _preference(path, rows, teams, seconds):
+    """Rank feasible histories only. Never use last run's inferred flags as evidence."""
+    reuse = exact = policy = 0
+    for i, source in enumerate(path.origins):
+        row = rows[i]
+        spent = source != i
+        if spent:
+            shared = len(teams[i] & teams[source])
+            # Two overlaps can be reciprocal rentals. Prefer reuse, don't force it.
+            reuse += max(0, shared - 1)
+            exact += bool(seconds[source])
+        if row.knife_source == 'policy':
+            stage = getattr(row, 'battle_stage', '')
+            prefer_spend = stage == 'D' or not row.kill_confirmed
+            policy += int(spent == prefer_spend)
+    # Outside the optional policy, retain the normal-start interpretation when
+    # evidence is tied. Prefer earlier starts for reproducible display on retries.
+    normal = tuple(int(i == source) for i, source in enumerate(path.origins))
+    return reuse, policy, sum(normal), exact, normal
+
+
+class DayPlan(NamedTuple):
+    flags: tuple
+    returns: tuple
+    remaining: list
+    estimate: dict
+
+
+def plan_day(records):
+    """One feasible display path, with seconds and stock bounds from ALL paths.
+
+    Input must be one account's game day in chronological order. None means
+    incomplete or conflicting evidence. Estimates must not trigger a notice.
+    """
+    rows = list(records)
+    teams = [_team(row) for row in rows]
+    paths = list(_paths(rows, teams))
+    if not paths:
+        return None
+    seconds = [carry_seconds(r.boss_hp, r.raw_damage, r.remain_time, r.battle_time)
+               for r in rows]
+    best = max(paths, key=lambda p: _preference(p, rows, teams, seconds))
+    returns = []
+    for i in range(len(rows)):
+        if not all(p.flags[i] == 1 for p in paths):
+            returns.append(0)
+            continue
+        # An observed start can resolve unknown seconds only if every path
+        # consumed THIS tail for the same duration.
+        observed = {next((rows[j].remain_time for j, src in enumerate(p.origins)
+                          if src == i and j != i), 0) for p in paths}
+        returns.append(observed.pop() if len(observed) == 1 and 0 not in observed else seconds[i])
+    stocks = [Counter(seconds[i] for i in p.pending) for p in paths]
+    lengths = sorted(set().union(*stocks), reverse=True)
+    bounds = [(s, min(stock[s] for stock in stocks), max(stock[s] for stock in stocks))
+              for s in lengths]
+    return DayPlan(best.flags, tuple(returns), bounds, Counter(seconds[i] for i in best.pending))
 
 
 def classify_day(records):
-    """Return only classifications shared by every legal daily sequence."""
-    records = list(records)
-    states = _day_states(records)
-    if not states:
-        return {}
-    result = {}
-    for i, record in enumerate(records):
-        flags = {state[2][i] for state in states}
-        if len(flags) == 1:
-            flag = flags.pop()
-            seconds = carry_seconds(record.boss_hp, record.raw_damage, record.remain_time, record.battle_time) if flag == 1 else 0
-            if flag == 1:
-                observed = {dict(state[3]).get(i) for state in states}
-                if len(observed) == 1 and None not in observed:
-                    seconds = observed.pop()
-            # Count real normal starts before applying the first-day display
-            # convention. Otherwise policy attacks would bypass the daily
-            # three-start limit and a later compensation kill could earn a
-            # fourth tail/token.
-            if flag == 0 and record.knife_source == 'policy':
-                flag = .5
-            result[i] = (flag, seconds)
-    return result
+    plan = plan_day(records)
+    return dict(enumerate(zip(plan.flags, plan.returns))) if plan else {}
 
 
 def remaining_carries(records):
-    """Remaining amounts by length, without claiming ambiguous tokens are free.
-
-    The lower/upper bounds count unconsumed tokens in all legal sequences;
-    identical-length tokens remain countable even if their origin is unclear.
-    None means the history cannot support a reliable reconstruction.
-    """
-    records = list(records)
-    if len({record.time for record in records}) != len(records):
-        return None
-    # First-day mode changes statistics, not actual carry ownership.
-    states = _day_states(records)
-    if not states:
-        return None
-    counts = []
-    for _, tokens, _, _ in states:
-        lengths = {}
-        for seconds, _, _ in tokens:
-            lengths[seconds] = lengths.get(seconds, 0) + 1
-        counts.append(lengths)
-    seconds = sorted({seconds for count in counts for seconds in count}, reverse=True)
-    return [(seconds, min(count.get(seconds, 0) for count in counts),
-             max(count.get(seconds, 0) for count in counts)) for seconds in seconds]
+    plan = plan_day(records)
+    return plan.remaining if plan else None

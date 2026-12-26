@@ -150,7 +150,7 @@
             <el-date-picker v-model="carryDate" type="date" value-format="YYYY-MM-DD" format="YYYY-MM-DD" :clearable="false" placeholder="选择会战首日" style="width: 100%" />
           </el-form-item>
         </el-form>
-        <p class="carry-description">开启会同步将该日已记录的完整刀改为补偿；已有尾刀和补偿保留。关闭不会回滚已修正记录。</p>
+        <p class="carry-description">开启后重新核对首日战报。多种解释都成立时，优先考虑前期存补、D 面用补。允许提前用补和正常起刀。关闭不会回滚已修正记录。</p>
         <template #footer>
           <el-button @click="carryDialogVisible = false" :disabled="carryLoading">取消</el-button>
           <el-button type="primary" :loading="carryLoading" @click="saveCarrySettings">保存并开启</el-button>
