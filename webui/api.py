@@ -704,6 +704,8 @@ async def correct_dao_record(
         correct.group_id,
     ):
         report_time[token.token] = 0
+        if clan_info := clanbattle_info.get(int(correct.group_id)):
+            clan_info.dao_update_time = int(time.time())
         return "修改成功"
     else:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "出刀编号不存在，请刷新战报后使用最新出刀编号")

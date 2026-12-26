@@ -1,10 +1,10 @@
 """Format queries using the same carryover reconstruction as attack typing."""
 
-from ..util.carryover import remaining_carries
+from ..util.carryover import plan_day
 from ..util.knife_policy import game_day
 
 
-def remaining_carry_members(records, timestamp, player_id=None):
+def remaining_carry_members(records, timestamp, player_id=None, *, show_estimate=False):
     day = game_day(timestamp)
     players = {}
     for record in records or []:
@@ -14,10 +14,11 @@ def remaining_carry_members(records, timestamp, player_id=None):
     for pcrid, attacks in sorted(players.items()):
         attacks.sort(key=lambda record: (record.time, record.id or 0))
         player_name = attacks[-1].name
-        remaining = remaining_carries(attacks)
-        if remaining is None:
+        plan = plan_day(attacks)
+        if plan is None:
             members.append(dict(pcrid=pcrid, name=player_name, detail='记录不足或存在冲突，无法确认', uncertain=True, has_remaining=True))
             continue
+        remaining = plan.remaining
         certain, uncertain = [], []
         for seconds, minimum, maximum in remaining:
             label = f'{seconds}s' if seconds else '秒数未知'
@@ -28,13 +29,19 @@ def remaining_carry_members(records, timestamp, player_id=None):
         detail = '、'.join(certain)
         if uncertain:
             detail += ('；另有待确认：' if detail else '待确认：') + '、'.join(uncertain)
+            if show_estimate:
+                preferred = '、'.join(
+                    (f'{sec}s' if sec else '秒数未知') + f'×{count}'
+                    for sec, count in sorted(plan.estimate.items(), reverse=True)
+                )
+                detail += f"（预计剩余：{preferred or '无'}）"
         members.append(dict(pcrid=pcrid, name=player_name, detail=detail or '暂无剩余补偿', uncertain=bool(uncertain) or any(seconds == 0 for seconds, _, _ in remaining), has_remaining=bool(detail)))
     return members
 
 
 def format_remaining_carries(records, timestamp, player_id=None, name=None):
     title = f"今日剩余补偿（{game_day(timestamp)}，05:00换日）"
-    members = remaining_carry_members(records, timestamp, player_id)
+    members = remaining_carry_members(records, timestamp, player_id, show_estimate=True)
     if not members:
         return title + '\n' + (f"{name or player_id}：" if player_id is not None else '') + '今日暂无已记录战报。'
     lines = [f"{member['name']}：{member['detail']}" for member in members if member['has_remaining'] or player_id is not None]

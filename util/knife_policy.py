@@ -32,4 +32,6 @@ def classify_knife(start_time, battle_time, killed, timestamp, policy=None):
         return 0.5
     if killed:
         return 1
-    return 0.5 if first_day_carry_active(policy, timestamp) else 0
+    # No earlier tail is available here. Apply first-day preferences only
+    # when comparing feasible histories in carryover.plan_day.
+    return 0
