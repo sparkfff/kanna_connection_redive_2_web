@@ -35,7 +35,6 @@ from .base import (
     get_kpireport,
     clanbattle_report,
     get_rank_lines_cached,
-    rank_lines_pic,
 )
 
 from .kpi import kpi_report
@@ -61,7 +60,7 @@ help_text = """
 【取消预约 + （数字）】取消预约
 【清空预约 + （数字）】（仅）管理，清空预约
 【查树】栞栞树上有几个人
-【查档线 + 排名】查本届会战档线，可查任意排名如【查档线 500 2000】，不带参数显示常用档位（含 1、2 名榜首档，奖励与第 3 名同档）
+【查档线 + 排名】与【分数线】使用相同表格，隐藏本公会。默认显示常用档位，可指定排名如【查档线 500 2000】
 【分数线】返回 WebUI 档线图片，仅显示有公会的档位，不含奖励与差距
 【下树】寄，掉刀了
 【挂树 + 数字】失误了, 寄
@@ -418,34 +417,29 @@ async def query_clan_rank_lines(bot: HoshinoBot, ev: CQEvent):
         await bot.send(ev, f"查档线失败：{e}")
         return
 
-    data = result["data"]
-    updated_at = result["updated_at"]
+    from .status_image import build_rank_lines_payload, render_status_image
 
-    # 优先图片输出，生成失败时退回文字
-    try:
-        await bot.send(ev, rank_lines_pic(data, ev.user_id, updated_at))
+    payload = build_rank_lines_payload(result, include_my=False)
+    if not payload["lines"]:
+        await bot.send(ev, "所查档位暂无可显示的公会")
         return
+    try:
+        picture = await asyncio.wait_for(render_status_image(payload, view="rank"), timeout=70)
     except Exception as e:
         logger.warning(f"档线图片生成失败，改用文字输出: {e}")
-
-    def _fmt(num: int) -> str:
-        return f"{num:,}" if num is not None else "未知"
-
-    msg = f"📡 本届会战档线（编号{data['clan_battle_id']}）\n"
-    if updated_at:
-        msg += f"🕒 数据时间 {time.strftime('%m-%d %H:%M', time.localtime(int(updated_at)))}\n"
-    for line in data["lines"]:
-        if line is None:
-            msg += "─" * 14 + "\n该档位暂无数据\n"
-            continue
-        rw = line.get("reward") or {}
-        msg += (
-            f"🏅{line['rank']}名 {_fmt(line['damage'])}\n"
-            f"　└ {line['clan_name']}（{line['member_num']}人/{line['leader_name']}）\n"
-        )
-        if rw:
-            msg += f"　└ 🎁 宝石×{rw.get('gem')} 行会币×{rw.get('coin')} 碎片×{rw.get('shard')}\n"
-    await bot.send(ev, msg.strip())
+        rows = [f"会战档线（编号{payload['clan_battle_id']}）"]
+        if payload["updated_at"]:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(payload["updated_at"]))
+            rows.append(f"数据时间 {stamp}")
+        for line in payload["lines"]:
+            score = f"{line['damage']:,}" if line.get("damage") is not None else "未知"
+            rows.append(
+                f"{line['rank']}名 {score} {line['clan_name']} "
+                f"（{line['leader_name']} / {line['member_num']}人）"
+            )
+        await bot.send(ev, "\n".join(rows))
+        return
+    await bot.send(ev, picture)
 
 
 @_member_command(r"预约\s?(\d)(\s\d+)?(\s\S*)?")

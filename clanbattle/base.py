@@ -210,38 +210,6 @@ def rank_line_kind(rank: int) -> str:
     return ""
 
 
-def rank_lines_pic(data: dict, qq: str, updated_at: int = 0) -> str:
-    """QQ 查档线结果转图片输出（image_draw 画卡片图，emoji 用文字替代避免字体缺字形）
-
-    updated_at 是这份数据的抓取时间。档线有本地缓存（同一刷新槽位内不重复抓取），
-    不把时间标出来就看不出来看到的是不是上一轮的数据。
-    """
-
-    def _fmt(num) -> str:
-        return f"{num:,}" if num is not None else "未知"
-
-    def _fmt_time(ts: int) -> str:
-        return time.strftime("%m-%d %H:%M", time.localtime(int(ts)))
-
-    text = f"本届会战档线（编号{data['clan_battle_id']}）\n"
-    if updated_at:
-        text += f"数据时间 {_fmt_time(updated_at)}\n"
-    text += "─" * 22 + "\n"
-    for line in data["lines"]:
-        if line is None:
-            text += "无\n\n"
-            continue
-        rw = line.get("reward") or {}
-        text += f"【{line['rank']}名】{_fmt(line['damage'])}\n"
-        text += f"　{line['clan_name']}（{line['member_num']}人/{line['leader_name']}）\n"
-        if rw:
-            text += (
-                f"　奖励 宝石{rw.get('gem')} / 行会币{rw.get('coin')} / 碎片{rw.get('shard')}\n"
-            )
-    text += f"\n自定义档位：查档线 500 2000\nqq：{qq}"
-    return image_draw(text)
-
-
 rankline_disabled = False
 """档线接口不可用标记：**连续失败到上限**后置 True，避免反复请求污染监控会话。
 到上限时会重登一次恢复监控会话；置位后要重启机器人才能再试（进程内）。"""
