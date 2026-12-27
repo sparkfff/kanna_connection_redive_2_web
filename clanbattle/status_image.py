@@ -112,14 +112,8 @@ def build_rank_lines_payload(result, *, include_my=True):
     my = data.get("my")
     lines = data.get("lines") or []
     if not include_my:
-        # 只过滤展示副本。我会可能正好位于查询档位，或是榜单末位。
-        own = my or {}
-        lines = [
-            line for line in lines
-            if line and (line.get("clan_name") or "").strip()
-            and line.get("rank") != own.get("rank")
-            and line.get("clan_name") != own.get("clan_name")
-        ]
+        # 只隐藏额外的我会标记，正常保留守线公会，包括本公会。
+        lines = [line for line in lines if line and (line.get("clan_name") or "").strip()]
     return {
         "clan_battle_id": data["clan_battle_id"],
         "lines": lines,
