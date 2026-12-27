@@ -106,13 +106,18 @@ def build_daily_payload(stats, clan_name, target_time, label, roster_known):
     }
 
 
-def build_rank_lines_payload(result):
+def build_rank_lines_payload(result, *, include_my=True):
     """Use the same cached ranking response as the dashboard and QQ query."""
     data = result["data"]
+    my = data.get("my")
+    lines = data.get("lines") or []
+    if not include_my:
+        # 只隐藏额外的我会标记，正常保留守线公会，包括本公会。
+        lines = [line for line in lines if line and (line.get("clan_name") or "").strip()]
     return {
         "clan_battle_id": data["clan_battle_id"],
-        "lines": data.get("lines") or [],
-        "my": data.get("my"),
+        "lines": lines,
+        "my": my if include_my else None,
         "updated_at": int(result.get("updated_at") or 0),
         "cached": bool(result.get("cached")),
         "stale": bool(result.get("stale")),
