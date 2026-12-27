@@ -27,7 +27,7 @@ from ..util.tools import anywhere_send
 from ..util.auto_boss import clan_boss_info
 from ..util.knife_policy import classify_knife, game_day
 from .base import find_item, format_bignum, format_precent
-from .damage_correction import DamageCorrectionTracker
+from .damage_correction import DamageCorrectionTracker, history_identity, history_key
 from .carry_schedule import sync_first_day_carry
 from ..util.hp_recovery import log_key, recover_caps
 
@@ -42,10 +42,14 @@ class ClanBattle:
         self.error_count = 0  # 失败计数
         self.loop_check = 0  # 循环检查(时间戳)
         self.group_id = group_id
+        self.user_id = 0
+        self.members: Dict[int, str] = {}
         self.client = None  # 登录后由 init() 赋值；先占位，避免未初始化时属性不存在
         self.notice_dao = []
         self.notice_attacks = []
         self.hp_recovery_time = 0
+        self._last_log_state = None
+        self._next_log_scan = 0
         self.notice_tree = []
         self.notice_fighter = []
         self.notice_subscribe = []
@@ -60,17 +64,13 @@ class ClanBattle:
     def set_rank(self, rank) -> bool:
         """更新会战排名，返回排名是否真的变了。
 
-        **只有变了才推进 `rank_update_time`**：网页端仪表盘的 SSE 只在
-        `dao_update_time` / `fighter_update_time` / `rank_update_time` 前进时才推送，
-        而排名是游戏侧每半小时刷一次、跟本团有没有人出刀无关。以前直接
-        `clan_info.rank = ...` 不打戳，于是「没人出刀」时排名变了前端也收不到，
-        卡片一直显示旧值、手动刷新页面才变（2026-09-24 用户报的现象）。
+        排名由游戏侧独立刷新。即使本团无人出刀，排名变化也要触发仪表盘 SSE。
         """
         new_rank = int(rank or 0)
         if new_rank == self.rank:
             return False
         self.rank = new_rank
-        self.rank_update_time = int(time.time())
+        self.rank_update_time = time.time()
         return True
 
     async def init(self, client: BaseClient, user_id: int, bot_id: int):
@@ -97,10 +97,11 @@ class ClanBattle:
         self.period = clan_boss_info.lap2stage(self.lap_num)
         self.refresh_latest_time(clan_battle_top)
         self.damage_correction.reset(clan_battle_top)
+        self.hp_recovery_time = 0
         await sync_first_day_carry(self.group_id, self)
         await pcr_sqla.reclassify_carry_day(self.group_id, game_day(time.time()))
-        self.members: Dict[int, str] = await self.all_member()
-        self.dao_update_time = int(time.time())
+        self.members = await self.all_member()
+        self.dao_update_time = time.time()
 
     async def get_coin(self) -> int:
         load_index: LoadIndexResponse = await self.client.load_index()
@@ -160,7 +161,7 @@ class ClanBattle:
                 if reload_detail_info.fighter_num != boss.fighter_num:
                     boss.fighter_num = reload_detail_info.fighter_num
                     # 战斗人数变化时同步打网页端标记，让 renew_dashboard 的 SSE 能感知并推送
-                    self.fighter_update_time = int(time.time())
+                    self.fighter_update_time = time.time()
                     return reload_detail_info.fighter_num
         except Exception:
             return 0
@@ -168,6 +169,40 @@ class ClanBattle:
 
     async def get_battle_log(self, page: int) -> ClanBattleLogListResponse:
         return await self.client.clan_battle_log(page, self.clan_battle_id)
+
+    async def refresh_records(self, loop_num: int, top: ClanBattleTopResponse):
+        if loop_num != self.loop_num:
+            raise CancelledError
+        # 只在监控快照不变时降频。相同秒数、相同血量也可能有新战报。
+        started = time.monotonic()
+        state = (
+            loop_num, self.clan_battle_id, game_day(time.time()),
+            tuple(history_identity(h) for h in top.damage_history or []),
+            tuple((b.order_num, b.lap_num, b.current_hp) for b in top.boss_info or []),
+        )
+        if (state == self._last_log_state and started < self._next_log_scan
+                and top.damage_history is not None and not self.notice_attacks
+                and not self.damage_correction.pending_kills and not self.damage_correction.pending_caps):
+            return
+
+        # 请求失败、分页不完整或明细尚未到达时，下一轮立即重试。
+        self._next_log_scan = 0
+        snapshot = await self.add_record(loop_num)
+        if loop_num != self.loop_num:
+            raise CancelledError
+        await self.reconcile_damage()
+        if snapshot is None:
+            return
+        first, logs = snapshot
+        if self.notice_attacks:
+            found = {log_key(log) for log in logs}
+            if any(history_key(h) not in found for h, *_ in self.notice_attacks):
+                return
+        # 静默期间仍定期检查所有页，补抓没有出现在 top 里的迟到记录。
+        self._last_log_state = state
+        self._next_log_scan = started + 60
+        if logs:
+            await self.recover_missing_hp(top, first, logs, loop_num)
 
     async def add_record(self, loop_num: int):
         # The API's sort_type does not prove which page is newest. Scan all
@@ -178,14 +213,20 @@ class ClanBattle:
             logger.exception(f"Battle log page 1 failed, group={self.group_id}")
             return
         logs = list(first.battle_list or [])
+        if not logs and (first.max_page == 0 or (first.max_page == 1 and first.battle_list == [])):
+            return first, logs
         pages = first.max_page if isinstance(first.max_page, int) and first.max_page > 0 else 1
+        complete = bool(logs) and first.max_page == pages
         for page in range(2, pages + 1):
             if loop_num != self.loop_num:
                 raise CancelledError
             try:
                 result = await self.get_battle_log(page)
+                if result.max_page != pages or not result.battle_list:
+                    complete = False
                 logs.extend(result.battle_list or [])
             except Exception:
+                complete = False
                 logger.exception(f"Battle log page {page} failed, group={self.group_id}")
         if not logs:
             return
@@ -195,6 +236,7 @@ class ClanBattle:
             identity = (record.battle_log_id, record.target_viewer_id, record.lap_num,
                         record.order_num, record.battle_end_time, record.total_damage)
             if record.battle_log_id is not None and identity in seen:
+                complete = False
                 continue
             seen.add(identity)
             unique.append(record)
@@ -215,12 +257,16 @@ class ClanBattle:
                 )
                 pending.append(item)
             except Exception:
+                complete = False
                 # Do not advance past a failed detail permanently: the next
                 # scan checks all keys again rather than just the latest time.
                 logger.exception(f"Battle detail failed, group={self.group_id}, log={record.battle_log_id}, key={key}")
+        if loop_num != self.loop_num:
+            raise CancelledError
         if pending:
             await pcr_sqla.add_record(pending)
-
+            self.dao_update_time = time.time()
+        return (first, logs) if complete else None
 
     async def general_single_record(
         self, record: BattleInfo, time: int, allow_damage_correction: bool = True
@@ -281,6 +327,9 @@ class ClanBattle:
         await pcr_sqla.delete_notice(
             item, self.group_id, order, lap=lap, max_age_hours=24
         )
+        from . import notice_update_time
+
+        notice_update_time[self.group_id] = time.time()
 
         if item == NoticeType.apply.value:
             return ""
@@ -306,42 +355,47 @@ class ClanBattle:
 
         开关按群独立，见 `dal.get_push_enabled`。
         """
-        push_enabled = await pcr_sqla.get_push_enabled(self.group_id)
-
         # 预约不受开关影响，先发
-        if NoticeType.subscribe.value in types:
+        if self.notice_subscribe and NoticeType.subscribe.value in types:
             await anywhere_send(
                 "\n".join(self.notice_subscribe), self.group_id, self.bot_id
             )
             self.notice_subscribe.clear()
 
-        if not push_enabled:
+        if not (self.notice_fighter or self.notice_dao or self.notice_tree):
+            return
+        if not await pcr_sqla.get_push_enabled(self.group_id):
             self.notice_fighter.clear()
             self.notice_dao.clear()
             self.notice_tree.clear()
             return
 
-        if NoticeType.fighter.value in types:
+        if self.notice_fighter and NoticeType.fighter.value in types:
             await anywhere_send(
                 "\n".join(self.notice_fighter), self.group_id, self.bot_id
             )
             self.notice_fighter.clear()
-        if NoticeType.dao.value in types:
+        if self.notice_dao and NoticeType.dao.value in types:
             await anywhere_send(
                 "\n".join(self.notice_dao[::-1]), self.group_id, self.bot_id
             )
             self.notice_dao.clear()
-        if NoticeType.tree.value in types:
+        if self.notice_tree and NoticeType.tree.value in types:
             await anywhere_send("\n".join(self.notice_tree), self.group_id, self.bot_id)
             self.notice_tree.clear()
 
     async def refresh_boss(self, clan_battle_top: ClanBattleTopResponse) -> bool:
         change = False
+        # 一次预查所有王。只对有预约的王重新按周目核实并消费通知。
+        subscriptions = await pcr_sqla.get_notice(
+            NoticeType.subscribe.value, self.group_id, max_age_hours=24
+        )
+        subscribed = {n.boss for n in subscriptions}
         # 获取当前血量,当前王数
         for i, boss in enumerate(self.boss):
             current_boss = clan_battle_top.boss_info[i]
             # 通知预约
-            if current_boss.current_hp and (
+            if current_boss.current_hp and current_boss.order_num in subscribed and (
                 subscribe_text := await self.notice_text(
                     current_boss.order_num,
                     current_boss.lap_num,
@@ -375,7 +429,7 @@ class ClanBattle:
             ):
                 from . import notice_update_time
 
-                notice_update_time[self.group_id] = int(time.time())
+                notice_update_time[self.group_id] = time.time()
             damage = self.damage_correction.history_damage(history)
             correction = (
                 f"（原始伤害{history.damage}）"
@@ -390,7 +444,6 @@ class ClanBattle:
                     self.notice_tree.append(offtree_text)
                 await self.notice_text(history.order_num, 0, NoticeType.apply.value)
 
-        self.dao_update_time = int(time.time())
         self.refresh_latest_time(clan_battle_top)
 
     async def build_attack_notices(self):
@@ -419,35 +472,28 @@ class ClanBattle:
         kills = set(self.damage_correction.pending_kills)
         if pending or kills:
             raw = {key: self.damage_correction.raw_for_key(key) for key in (*pending, *kills)}
-            await pcr_sqla.correct_kill_damage(self.group_id, pending, kills, raw)
+            if await pcr_sqla.correct_kill_damage(self.group_id, pending, kills, raw):
+                self.dao_update_time = time.time()
             for key, cap in pending.items():
                 if self.damage_correction.pending_caps.get(key) == cap:
                     del self.damage_correction.pending_caps[key]
             self.damage_correction.pending_kills.difference_update(kills)
 
-    async def recover_missing_hp(self, top):
+    async def recover_missing_hp(self, top, first, logs, loop_num):
         now = time.time()
-        if now - self.hp_recovery_time < 120:
+        if now - self.hp_recovery_time < 120 or not first.battle_list or not first.max_page:
             return
-        today = await pcr_sqla.get_day_rcords(int(now), self.group_id)
-        if not any(r.kill_confirmed and not r.boss_hp for r in today or []):
+        if not await pcr_sqla.has_missing_kill_hp(int(now), self.group_id):
             return
         self.hp_recovery_time = now
-        battle_id = self.clan_battle_id
         try:
-            first = await self.get_battle_log(1)
-            if not first.battle_list or not first.max_page:
-                return
-            logs = list(first.battle_list)
+            # 复用本轮完整分页，仍重新取首页验证扫描期间列表未移动。
             signature = [(r.battle_log_id, log_key(r), r.total_damage) for r in first.battle_list]
-            for page in range(2, first.max_page + 1):
-                result = await self.get_battle_log(page)
-                if result.max_page != first.max_page or not result.battle_list:
-                    return
-                logs.extend(result.battle_list)
             check = await self.get_battle_log(1)
-            if (self.clan_battle_id != battle_id or check.max_page != first.max_page
+            if (self.loop_num != loop_num or self.clan_battle_id != top.clan_battle_id
+                    or check.max_page != first.max_page
                     or signature != [(r.battle_log_id, log_key(r), r.total_damage) for r in check.battle_list or []]):
+                self._next_log_scan = 0
                 return
             times = [r.battle_end_time for r in logs]
             records = await pcr_sqla.get_recovery_records(self.group_id, min(times), max(times))
@@ -460,9 +506,10 @@ class ClanBattle:
                 if maximum > 0 and maximum == live.get(r.boss):
                     maximums[r.lap, r.boss] = int(maximum)
             caps, raw = recover_caps(records, logs, maximums)
-            if caps:
-                await pcr_sqla.correct_kill_damage(self.group_id, caps, set(caps), raw)
+            if caps and await pcr_sqla.correct_kill_damage(self.group_id, caps, set(caps), raw):
+                self.dao_update_time = time.time()
         except Exception as e:
+            self._next_log_scan = 0
             logger.warning(f"会战血量恢复暂未完成 group={self.group_id}: {e}")
 
     async def all_member(self):
@@ -538,6 +585,7 @@ class ClanBattlePool(PoolBase):
             if clan_battle_top.clan_battle_id and clan_battle_top.clan_battle_id != clan_info.clan_battle_id:
                 clan_info.clan_battle_id = clan_battle_top.clan_battle_id
                 clan_info.damage_correction.reset(clan_battle_top)
+                clan_info.hp_recovery_time = 0
                 clan_info.period = clan_boss_info.lap2stage(clan_battle_top.lap_num) if clan_battle_top.lap_num else ""
             await sync_first_day_carry(clan_info.group_id, clan_info)
             clan_info.lap_num = clan_battle_top.lap_num
@@ -564,9 +612,7 @@ class ClanBattlePool(PoolBase):
 
             # Damage histories can change even when a snapshot's HP does not.
             await clan_info.record_change(clan_battle_top)
-            await clan_info.add_record(loop_num)
-            await clan_info.reconcile_damage()
-            await clan_info.recover_missing_hp(clan_battle_top)
+            await clan_info.refresh_records(loop_num, clan_battle_top)
             await clan_info.build_attack_notices()
             await clan_info.send_notice(
                 [NoticeType.dao.value, NoticeType.tree.value]
@@ -575,7 +621,8 @@ class ClanBattlePool(PoolBase):
         asyncio.create_task(
             self.add_task(
                 PrioritizedQueryItem(data=ClanbattleItem(clan_info, loop_num)),
-                int(time.time() - clan_info.loop_check),
+                # add_task 把 0 当作首次入队，亚秒轮询也应遵守最小间隔。
+                max(0.001, time.time() - clan_info.loop_check),
                 True,
                 f"会战群{str(clan_info.group_id)}",
             )

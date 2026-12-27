@@ -1,4 +1,5 @@
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -92,6 +93,15 @@ class SQALA:
             # create_all 只建缺失的表、不改已存在的表（keep_existing 也只是别动它），
             # 所以给老表加字段必须自己来，见 _run_migrations。
             await conn.run_sync(self._run_migrations)
+            # Cover log-key lookups and restrict a player's replay to one game day.
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_recorddao_group_log "
+                "ON recorddao(group_id, time, pcrid, lap, boss)"
+            )
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_recorddao_group_player_time "
+                "ON recorddao(group_id, pcrid, time)"
+            )
 
     @staticmethod
     def _run_migrations(conn):
@@ -246,28 +256,33 @@ class SQALA:
             async with session.begin():
                 session.add_all(dao_list)
                 await session.flush()
+                affected = defaultdict(set)
                 for record in dao_list:
                     record.battle_log_id = record.id
-                for group_id, day in {(r.group_id, game_day(r.time)) for r in dao_list}:
-                    await self._reclassify_carry_day(session, group_id, day)
+                    affected[record.group_id, game_day(record.time)].add(record.pcrid)
+                for (group_id, day), players in affected.items():
+                    await self._reclassify_carry_day(session, group_id, day, players)
 
     async def reclassify_carry_day(self, group_id: int, day: str):
         async with self.async_session() as session:
             async with session.begin():
                 await self._reclassify_carry_day(session, group_id, day)
 
-    async def _reclassify_carry_day(self, session, group_id: int, day: str) -> int:
-        """Commit evidence and its dependent flags together, including late inserts."""
+    async def _reclassify_carry_day(self, session, group_id: int, day: str, player_ids=None) -> int:
+        """Replay the entire day for affected players. Startup and policy changes cover everyone."""
         start, end = first_day_window(day)
         setting = await session.get(GroupSetting, int(group_id))
         first_day = (setting and setting.first_day_carry_enabled
                      and setting.first_day_carry_date == day)
-        result = await session.execute(select(RecordDao).where(
+        query = select(RecordDao).where(
             RecordDao.group_id == group_id, RecordDao.time >= start, RecordDao.time < end,
-        ).order_by(RecordDao.time, RecordDao.id))
+        )
+        if player_ids is not None:
+            query = query.where(RecordDao.pcrid.in_(player_ids))
+        result = await session.execute(query.order_by(RecordDao.time, RecordDao.id))
         players = {}
         for record in result.scalars():
-            if first_day and record.knife_source != 'manual':
+            if first_day and record.knife_source not in ('manual', 'policy'):
                 record.knife_source = 'policy'
             players.setdefault(record.pcrid, []).append(record)
 
@@ -280,7 +295,8 @@ class SQALA:
                 if record.knife_source != 'manual' and record.flag != flag:
                     record.flag = flag
                     changed += 1
-                record.carry_seconds = seconds
+                if record.carry_seconds != seconds:
+                    record.carry_seconds = seconds
         return changed
 
     async def get_attack_record(self, group_id: int, key):
@@ -300,33 +316,53 @@ class SQALA:
             ).order_by(RecordDao.time, RecordDao.id))
             return result.scalars().all()
 
-    async def correct_kill_damage(self, group_id: int, caps: dict, kills=(), raw_damages=None):
+    async def has_missing_kill_hp(self, timestamp: int, group_id: int) -> bool:
+        start, end = first_day_window(game_day(timestamp))
+        async with self.async_session() as session:
+            result = await session.execute(select(RecordDao.id).where(
+                RecordDao.group_id == group_id, RecordDao.time >= start, RecordDao.time < end,
+                RecordDao.kill_confirmed.is_(True), RecordDao.boss_hp == 0,
+            ).limit(1))
+            return result.first() is not None
+
+    async def correct_kill_damage(self, group_id: int, caps: dict, kills=(), raw_damages=None) -> bool:
         raw_damages = raw_damages or {}
+        keys = set(caps).union(kills)
+        if not keys:
+            return False
+        affected = defaultdict(set)
         async with self.async_session() as session:
             async with session.begin():
-                for key in dict.fromkeys((*caps, *kills)):
-                    pcrid, lap, boss, timestamp = key
-                    cap = caps.get(key)
-                    result = await session.execute(
-                        select(RecordDao).where(
-                            RecordDao.group_id == group_id,
-                            RecordDao.pcrid == pcrid,
-                            RecordDao.lap == lap,
-                            RecordDao.boss == boss,
-                            RecordDao.time == timestamp,
-                        )
-                    )
-                    records = result.scalars().all()
-                    if len(records) == 1:
+                # Batch lookups by timestamp, retaining the exact four-field
+                # match and collision check even when several players hit at once.
+                times = sorted({key[3] for key in keys})
+                for offset in range(0, len(times), 500):
+                    result = await session.execute(select(RecordDao).where(
+                        RecordDao.group_id == group_id,
+                        RecordDao.time.in_(times[offset:offset + 500]),
+                    ))
+                    matches = defaultdict(list)
+                    for row in result.scalars():
+                        matches[row.pcrid, row.lap, row.boss, row.time].append(row)
+                    for key, records in matches.items():
+                        if key not in keys or len(records) != 1:
+                            continue
                         record = records[0]
-                        record.raw_damage = max(record.raw_damage, record.damage, raw_damages.get(key) or 0)
-                        if cap is not None and record.damage > cap:
-                            record.damage = cap
+                        cap = caps.get(key)
+                        raw = max(record.raw_damage, record.damage, raw_damages.get(key) or 0)
+                        # The timeline often arrived with this exact correction already applied.
+                        if (record.kill_confirmed and raw == record.raw_damage
+                                and (cap is None or (cap == record.boss_hp and record.damage <= cap))):
+                            continue
+                        record.raw_damage = raw
                         record.kill_confirmed = True
                         if cap is not None:
+                            record.damage = min(record.damage, cap)
                             record.boss_hp = cap
-                for day in {game_day(key[3]) for key in (*caps, *kills)}:
-                    await self._reclassify_carry_day(session, group_id, day)
+                        affected[game_day(record.time)].add(record.pcrid)
+                for day, players in affected.items():
+                    await self._reclassify_carry_day(session, group_id, day, players)
+        return bool(affected)
 
     async def get_record_keys_at(self, group_id: int, timestamp: int) -> set:
         async with self.async_session() as session:
@@ -465,7 +501,7 @@ class SQALA:
                     RecordDao.id == record.id, RecordDao.group_id == group_id,
                 ).values(flag=flag, knife_source='manual', carry_seconds=0))
                 if result.rowcount:
-                    await self._reclassify_carry_day(session, group_id, game_day(record.time))
+                    await self._reclassify_carry_day(session, group_id, game_day(record.time), {record.pcrid})
                     return True
                 return False
 

@@ -1,3 +1,5 @@
+import time
+
 from ..client import tw_pcrclient
 from ..database.dal import pcr_sqla
 from ..util.clan_schedule import clan_schedule
@@ -22,4 +24,6 @@ async def sync_first_day_carry(group_id, clan_info=None):
         group_id, True, day, automatic=True, battle_id=battle_id, resolve_only=True,
     )
     policy = await pcr_sqla.get_first_day_carry_policy(group_id)
+    # 策略也会在网页查询时自动解析，通知已打开的战报和仪表盘。
+    clan_info.dao_update_time = time.time()
     return dict(policy, corrected_count=count)
